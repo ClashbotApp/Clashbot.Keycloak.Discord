@@ -20,6 +20,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response;
 import org.jboss.logging.Logger;
 import org.keycloak.broker.oidc.AbstractOAuth2IdentityProvider;
@@ -29,12 +30,20 @@ import org.keycloak.broker.provider.IdentityBrokerException;
 import org.keycloak.broker.provider.UserAuthenticationIdentityProvider;
 import org.keycloak.broker.provider.util.SimpleHttp;
 import org.keycloak.broker.social.SocialIdentityProvider;
+import org.keycloak.common.util.Time;
 import org.keycloak.events.EventBuilder;
+import org.keycloak.models.FederatedIdentityModel;
 import org.keycloak.models.KeycloakSession;
+import org.keycloak.models.UserModel;
+import org.keycloak.models.UserSessionModel;
+import org.keycloak.representations.AccessTokenResponse;
 import org.keycloak.services.ErrorPageException;
 import org.keycloak.services.messages.Messages;
+import org.keycloak.util.JsonSerialization;
 
+import java.io.IOException;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.regex.Pattern;
 
@@ -72,6 +81,88 @@ public class DiscordIdentityProvider
 
     protected String getProfileEndpointForValidation(EventBuilder event) {
         return PROFILE_URL;
+    }
+
+    @Override
+    public Response retrieveToken(
+            KeycloakSession session,
+            FederatedIdentityModel identity,
+            UserSessionModel userSession,
+            UserModel user) {
+        if (identity == null || identity.getToken() == null) {
+            return createTokenError(
+                    Response.Status.BAD_GATEWAY,
+                    "token_storage_disabled",
+                    "Enable Store tokens for the Discord identity provider.");
+        }
+
+        String tokenBeforeRefresh = identity.getToken();
+        Response storedTokenResponse = super.retrieveToken(session, identity);
+
+        if (storedTokenResponse.getStatusInfo().getFamily() != Response.Status.Family.SUCCESSFUL) {
+            return storedTokenResponse;
+        }
+
+        storedTokenResponse.close();
+
+        if (!Objects.equals(tokenBeforeRefresh, identity.getToken())) {
+            session.users().updateFederatedIdentity(session.getContext().getRealm(), user, identity);
+        }
+
+        try {
+            OAuthResponse storedToken = JsonSerialization.readValue(identity.getToken(), OAuthResponse.class);
+            return createBrokerTokenResponse(storedToken);
+        } catch (IOException exception) {
+            log.error("Could not read the stored Discord token response", exception);
+            return createTokenError(
+                    Response.Status.BAD_GATEWAY,
+                    "invalid_token_response",
+                    "The stored Discord token response could not be read.");
+        }
+    }
+
+    private Response createBrokerTokenResponse(OAuthResponse storedToken) {
+        if (storedToken.getToken() == null || storedToken.getToken().isBlank()) {
+            return createTokenError(
+                    Response.Status.BAD_GATEWAY,
+                    "invalid_token_response",
+                    "The stored Discord token response does not contain an access token.");
+        }
+
+        Long accessTokenExpiration = storedToken.getAccessTokenExpiration();
+        if (accessTokenExpiration == null || accessTokenExpiration <= 0) {
+            return createTokenError(
+                    Response.Status.UNAUTHORIZED,
+                    "token_expired",
+                    "The Discord token expiration is unavailable. Sign in again to refresh the stored token metadata.");
+        }
+
+        long expiresIn = Math.max(0, accessTokenExpiration - Time.currentTime());
+        if (expiresIn == 0) {
+            return createTokenError(
+                    Response.Status.UNAUTHORIZED,
+                    "token_expired",
+                    "The Discord access token has expired and could not be refreshed.");
+        }
+
+        AccessTokenResponse response = new AccessTokenResponse();
+        response.setToken(storedToken.getToken());
+        response.setTokenType(getStoredTokenType(storedToken));
+        response.setExpiresIn(expiresIn);
+
+        return Response.ok(response).type(MediaType.APPLICATION_JSON_TYPE).build();
+    }
+
+    private String getStoredTokenType(OAuthResponse storedToken) {
+        Object tokenType = storedToken.getOtherClaims().get("token_type");
+        return tokenType instanceof String value && !value.isBlank() ? value : "Bearer";
+    }
+
+    private Response createTokenError(Response.Status status, String error, String description) {
+        return Response.status(status)
+                .entity(Map.of("error", error, "error_description", description))
+                .type(MediaType.APPLICATION_JSON_TYPE)
+                .build();
     }
 
     protected BrokeredIdentityContext extractIdentityFromProfile(EventBuilder event, JsonNode profile) {
